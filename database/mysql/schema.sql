@@ -49,12 +49,28 @@ CREATE TABLE appointments (
   check_in_time DATETIME,
   notes VARCHAR(500),
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  active_scheduled_doctor_id INT GENERATED ALWAYS AS (
+    CASE
+      WHEN appointment_type = 'SCHEDULED'
+       AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
+      THEN doctor_id
+      ELSE NULL
+    END
+  ) STORED,
+  active_scheduled_time DATETIME GENERATED ALWAYS AS (
+    CASE
+      WHEN appointment_type = 'SCHEDULED'
+       AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
+      THEN scheduled_time
+      ELSE NULL
+    END
+  ) STORED,
   CONSTRAINT fk_app_patient FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
   CONSTRAINT fk_app_doctor FOREIGN KEY (doctor_id) REFERENCES doctors(doctor_id) ON DELETE CASCADE,
   CONSTRAINT chk_app_type CHECK (appointment_type IN ('SCHEDULED', 'WALK_IN', 'EMERGENCY')),
   CONSTRAINT chk_app_status CHECK (status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED', 'NO_SHOW')),
   CONSTRAINT chk_app_priority CHECK (priority BETWEEN 0 AND 3),
-  INDEX idx_app_active_slot (doctor_id, scheduled_time, appointment_type, status),
+  UNIQUE KEY ux_doctor_slot_active (active_scheduled_doctor_id, active_scheduled_time),
   INDEX idx_app_doctor_time (doctor_id, scheduled_time),
   INDEX idx_app_patient (patient_id),
   INDEX idx_app_checkin (check_in_time)
@@ -160,19 +176,6 @@ BEGIN
   ELSEIF NEW.appointment_type = 'WALK_IN' THEN
     SET NEW.priority = 2;
   END IF;
-
-  IF NEW.appointment_type = 'SCHEDULED'
-     AND NEW.status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
-     AND EXISTS (
-       SELECT 1
-       FROM appointments
-       WHERE doctor_id = NEW.doctor_id
-         AND scheduled_time = NEW.scheduled_time
-         AND appointment_type = 'SCHEDULED'
-         AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
-     ) THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Doctor already has an active scheduled appointment at this time.';
-  END IF;
 END//
 
 CREATE TRIGGER trg_before_appointment_update_validate
@@ -193,20 +196,6 @@ BEGIN
 
   IF OLD.status = 'CANCELLED' AND NEW.status NOT IN ('CANCELLED', 'BOOKED') THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cancelled appointments can only remain cancelled or be rescheduled.';
-  END IF;
-
-  IF NEW.appointment_type = 'SCHEDULED'
-     AND NEW.status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
-     AND EXISTS (
-       SELECT 1
-       FROM appointments
-       WHERE appointment_id <> NEW.appointment_id
-         AND doctor_id = NEW.doctor_id
-         AND scheduled_time = NEW.scheduled_time
-         AND appointment_type = 'SCHEDULED'
-         AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
-     ) THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Doctor already has an active scheduled appointment at this time.';
   END IF;
 END//
 
