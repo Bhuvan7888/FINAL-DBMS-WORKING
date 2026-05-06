@@ -1,5 +1,8 @@
 node_modules/
 __pycache__/
+*.py[cod]
 .DS_Store
 *.zip
+*.db-shm
+*.db-wal
 *.db.backup-before-schema-fix

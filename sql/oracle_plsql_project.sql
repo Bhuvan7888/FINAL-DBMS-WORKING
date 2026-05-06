@@ -122,7 +122,8 @@ CREATE TABLE delay_log (
   message VARCHAR2(500) NOT NULL,
   created_at DATE DEFAULT SYSDATE NOT NULL,
   CONSTRAINT fk_delay_doctor FOREIGN KEY (doctor_id) REFERENCES doctors(doctor_id) ON DELETE CASCADE,
-  CONSTRAINT fk_delay_app FOREIGN KEY (appointment_id) REFERENCES appointments(appointment_id) ON DELETE SET NULL
+  CONSTRAINT fk_delay_app FOREIGN KEY (appointment_id) REFERENCES appointments(appointment_id) ON DELETE SET NULL,
+  CONSTRAINT chk_delay_minutes CHECK (delay_minutes > 0)
 );
 
 CREATE TABLE notifications (
@@ -256,7 +257,9 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
     p_from_time DATE,
     p_ignore_appointment_id NUMBER
   ) RETURN DATE IS
-    v_slot DATE := p_from_time;
+    v_slot DATE := TRUNC(p_from_time, 'HH24')
+      + (CEIL(((p_from_time - TRUNC(p_from_time, 'HH24')) * 1440) / slot_step_minutes)
+      * slot_step_minutes / 1440);
     v_count NUMBER;
   BEGIN
     LOOP
@@ -285,7 +288,12 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
         AND TRUNC(scheduled_time) = TRUNC(p_day)
         AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
       ORDER BY
-        CASE appointment_type WHEN 'EMERGENCY' THEN 0 WHEN 'SCHEDULED' THEN 1 ELSE 2 END,
+        CASE
+          WHEN status = 'IN_CONSULTATION' THEN 0
+          WHEN appointment_type = 'EMERGENCY' THEN 1
+          WHEN appointment_type = 'SCHEDULED' THEN 2
+          ELSE 3
+        END,
         CASE WHEN appointment_type = 'SCHEDULED' THEN scheduled_time ELSE NVL(check_in_time, scheduled_time) END,
         appointment_id;
 
@@ -366,7 +374,9 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
       v_checkin := SYSDATE;
     END IF;
 
-    IF v_type = 'SCHEDULED' THEN
+    IF v_type IN ('EMERGENCY', 'WALK_IN') THEN
+      v_scheduled_time := SYSDATE;
+    ELSIF v_type = 'SCHEDULED' THEN
       v_scheduled_time := next_slot(p_doctor_id, p_scheduled_time, NULL);
     END IF;
 
@@ -395,12 +405,17 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
     v_doctor_id NUMBER;
     v_day DATE;
     v_grace VARCHAR2(20);
+    v_status VARCHAR2(30);
   BEGIN
-    SELECT doctor_id, scheduled_time
-    INTO v_doctor_id, v_day
+    SELECT doctor_id, scheduled_time, status
+    INTO v_doctor_id, v_day, v_status
     FROM appointments
     WHERE appointment_id = p_appointment_id
     FOR UPDATE;
+
+    IF v_status NOT IN ('BOOKED', 'NO_SHOW') THEN
+      RAISE_APPLICATION_ERROR(-20004, 'Only booked or no-show appointments can be checked in.');
+    END IF;
 
     v_grace := check_grace(p_appointment_id, p_arrival_time);
 
@@ -429,12 +444,17 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
     v_doctor_id NUMBER;
     v_day DATE;
     v_active NUMBER;
+    v_status VARCHAR2(30);
   BEGIN
-    SELECT doctor_id, scheduled_time
-    INTO v_doctor_id, v_day
+    SELECT doctor_id, scheduled_time, status
+    INTO v_doctor_id, v_day, v_status
     FROM appointments
     WHERE appointment_id = p_appointment_id
     FOR UPDATE;
+
+    IF v_status NOT IN ('BOOKED', 'CHECKED_IN') THEN
+      RAISE_APPLICATION_ERROR(-20005, 'Appointment must be booked or checked in before consultation starts.');
+    END IF;
 
     SELECT COUNT(*)
     INTO v_active
@@ -463,12 +483,23 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
   PROCEDURE finish_consultation(p_appointment_id NUMBER) IS
     v_doctor_id NUMBER;
     v_day DATE;
+    v_open NUMBER;
   BEGIN
     SELECT doctor_id, scheduled_time
     INTO v_doctor_id, v_day
     FROM appointments
     WHERE appointment_id = p_appointment_id
     FOR UPDATE;
+
+    SELECT COUNT(*)
+    INTO v_open
+    FROM consultations
+    WHERE appointment_id = p_appointment_id
+      AND end_time IS NULL;
+
+    IF v_open = 0 THEN
+      RAISE_APPLICATION_ERROR(-20006, 'No active consultation found for this appointment.');
+    END IF;
 
     UPDATE consultations
     SET end_time = SYSDATE
@@ -490,12 +521,17 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
   PROCEDURE cancel_appointment(p_appointment_id NUMBER) IS
     v_doctor_id NUMBER;
     v_day DATE;
+    v_status VARCHAR2(30);
   BEGIN
-    SELECT doctor_id, scheduled_time
-    INTO v_doctor_id, v_day
+    SELECT doctor_id, scheduled_time, status
+    INTO v_doctor_id, v_day, v_status
     FROM appointments
     WHERE appointment_id = p_appointment_id
     FOR UPDATE;
+
+    IF v_status IN ('COMPLETED', 'IN_CONSULTATION') THEN
+      RAISE_APPLICATION_ERROR(-20007, 'Completed or active consultations cannot be cancelled.');
+    END IF;
 
     UPDATE appointments
     SET status = 'CANCELLED'
@@ -510,12 +546,17 @@ CREATE OR REPLACE PACKAGE BODY smart_scheduler_pkg AS
     v_doctor_id NUMBER;
     v_old_time DATE;
     v_new_time DATE;
+    v_status VARCHAR2(30);
   BEGIN
-    SELECT doctor_id, scheduled_time
-    INTO v_doctor_id, v_old_time
+    SELECT doctor_id, scheduled_time, status
+    INTO v_doctor_id, v_old_time, v_status
     FROM appointments
     WHERE appointment_id = p_appointment_id
     FOR UPDATE;
+
+    IF v_status IN ('COMPLETED', 'IN_CONSULTATION') THEN
+      RAISE_APPLICATION_ERROR(-20008, 'Completed or active consultations cannot be rescheduled.');
+    END IF;
 
     v_new_time := next_slot(v_doctor_id, p_new_time, p_appointment_id);
 
@@ -611,7 +652,7 @@ END;
 CREATE OR REPLACE TRIGGER trg_after_consultation_notify
 AFTER UPDATE OF end_time ON consultations
 FOR EACH ROW
-WHEN (NEW.end_time IS NOT NULL)
+WHEN (NEW.end_time IS NOT NULL AND OLD.end_time IS NULL)
 BEGIN
   INSERT INTO notifications(appointment_id, message)
   VALUES (:NEW.appointment_id, 'Consultation completed. Thank you for visiting.');
@@ -633,13 +674,10 @@ END;
 CREATE OR REPLACE TRIGGER trg_after_delay_notify
 AFTER INSERT ON delay_log
 FOR EACH ROW
+WHEN (NEW.appointment_id IS NOT NULL)
 BEGIN
   INSERT INTO notifications(appointment_id, message)
-  SELECT appointment_id, :NEW.message
-  FROM appointments
-  WHERE doctor_id = :NEW.doctor_id
-    AND status IN ('BOOKED', 'CHECKED_IN')
-    AND appointment_id = NVL(:NEW.appointment_id, appointment_id);
+  VALUES (:NEW.appointment_id, :NEW.message);
 END;
 /
 

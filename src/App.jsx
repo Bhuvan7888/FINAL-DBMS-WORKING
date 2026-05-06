@@ -35,8 +35,22 @@ async function api(path, options = {}) {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Request failed");
+  const contentType = response.headers.get("content-type") || "";
+  const text = await response.text();
+  let data = {};
+
+  if (text && contentType.includes("application/json")) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("Server returned invalid JSON.");
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(data.error || text.trim() || "API server is unavailable. Start the Python backend on port 8000.");
+  }
+
   return data;
 }
 

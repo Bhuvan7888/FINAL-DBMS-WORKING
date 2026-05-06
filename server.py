@@ -22,6 +22,14 @@ def iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M")
 
 
+def round_up_to_slot(dt, step_minutes=SLOT_STEP_MINUTES):
+    rounded = dt.replace(second=0, microsecond=0)
+    remainder = rounded.minute % step_minutes
+    if remainder:
+        rounded += timedelta(minutes=step_minutes - remainder)
+    return rounded
+
+
 def parse_dt(value):
     try:
         return datetime.strptime(value[:16], "%Y-%m-%dT%H:%M")
@@ -74,8 +82,6 @@ CREATE TABLE IF NOT EXISTS appointments (
         CHECK (status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED', 'NO_SHOW')),
     priority INTEGER NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 3),
     check_in_time TEXT,
-    queue_position INTEGER,
-    estimated_time TEXT,
     notes TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -106,6 +112,14 @@ CREATE TABLE IF NOT EXISTS doctor_availability (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS queue_status (
+    queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    appointment_id INTEGER NOT NULL UNIQUE REFERENCES appointments(appointment_id) ON DELETE CASCADE,
+    queue_position INTEGER NOT NULL CHECK (queue_position > 0),
+    estimated_time TEXT NOT NULL,
+    last_updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS delay_log (
     delay_id INTEGER PRIMARY KEY AUTOINCREMENT,
     doctor_id INTEGER NOT NULL REFERENCES doctors(doctor_id) ON DELETE CASCADE,
@@ -125,6 +139,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 CREATE INDEX IF NOT EXISTS idx_notifications_appointment ON notifications(appointment_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_delay_doctor ON delay_log(doctor_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_queue_status_order ON queue_status(queue_position, estimated_time);
 
 CREATE VIEW IF NOT EXISTS v_daily_queue_status AS
 SELECT
@@ -135,11 +150,12 @@ SELECT
     a.scheduled_time,
     a.appointment_type,
     a.status,
-    a.queue_position,
-    a.estimated_time
+    q.queue_position,
+    q.estimated_time
 FROM appointments a
 JOIN patients p ON p.patient_id = a.patient_id
-JOIN doctors d ON d.doctor_id = a.doctor_id;
+JOIN doctors d ON d.doctor_id = a.doctor_id
+LEFT JOIN queue_status q ON q.appointment_id = a.appointment_id;
 
 CREATE VIEW IF NOT EXISTS v_doctor_performance AS
 SELECT
@@ -175,6 +191,7 @@ CREATE TRIGGER IF NOT EXISTS trg_slot_released_notice
 AFTER UPDATE OF status ON appointments
 WHEN NEW.status = 'CANCELLED'
 BEGIN
+    DELETE FROM queue_status WHERE appointment_id = NEW.appointment_id;
     INSERT INTO notifications(appointment_id, message)
     VALUES (NEW.appointment_id, 'Appointment cancelled and slot released for reuse.');
 END;
@@ -204,7 +221,7 @@ def seed(conn):
     ]
     conn.executemany("INSERT INTO doctors(name, specialization, avg_consult_time) VALUES (?, ?, ?)", doctors)
     conn.executemany("INSERT INTO patients(name, phone, email) VALUES (?, ?, ?)", patients)
-    base = now().replace(minute=0) + timedelta(minutes=30)
+    base = round_up_to_slot(now() + timedelta(minutes=30))
     slots = [
         (1, 1, base),
         (2, 1, base + timedelta(minutes=15)),
@@ -234,9 +251,10 @@ def mark_no_shows(conn, doctor_id=None, day=None):
     for row in rows:
         if current > parse_dt(row["scheduled_time"]) + timedelta(minutes=GRACE_MINUTES):
             conn.execute(
-                "UPDATE appointments SET status = 'NO_SHOW', queue_position = NULL, estimated_time = NULL WHERE appointment_id = ?",
+                "UPDATE appointments SET status = 'NO_SHOW' WHERE appointment_id = ?",
                 (row["appointment_id"],),
             )
+            conn.execute("DELETE FROM queue_status WHERE appointment_id = ?", (row["appointment_id"],))
             conn.execute(
                 "INSERT INTO notifications(appointment_id, message) VALUES (?, ?)",
                 (row["appointment_id"], "Marked no-show after the grace period expired."),
@@ -271,13 +289,26 @@ def recalc_queue(conn, doctor_id, day):
     mark_no_shows(conn, doctor_id, day)
     avg = conn.execute("SELECT avg_consult_time FROM doctors WHERE doctor_id = ?", (doctor_id,)).fetchone()
     avg_minutes = avg["avg_consult_time"] if avg else 12
+    conn.execute(
+        """DELETE FROM queue_status
+           WHERE appointment_id IN (
+               SELECT appointment_id FROM appointments
+               WHERE doctor_id = ? AND date(scheduled_time) = date(?)
+           )""",
+        (doctor_id, day),
+    )
     rows = conn.execute(
         """SELECT * FROM appointments
            WHERE doctor_id = ?
              AND date(scheduled_time) = date(?)
              AND status IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
            ORDER BY
-             CASE appointment_type WHEN 'EMERGENCY' THEN 0 WHEN 'SCHEDULED' THEN 1 ELSE 2 END,
+             CASE
+               WHEN status = 'IN_CONSULTATION' THEN 0
+               WHEN appointment_type = 'EMERGENCY' THEN 1
+               WHEN appointment_type = 'SCHEDULED' THEN 2
+               ELSE 3
+             END,
              CASE WHEN appointment_type = 'SCHEDULED' THEN scheduled_time ELSE COALESCE(check_in_time, scheduled_time) END,
              scheduled_time,
              appointment_id""",
@@ -297,17 +328,20 @@ def recalc_queue(conn, doctor_id, day):
         if row["status"] != "IN_CONSULTATION":
             cursor = shift_for_unavailability(conn, doctor_id, cursor, avg_minutes)
         conn.execute(
-            "UPDATE appointments SET queue_position = ?, estimated_time = ? WHERE appointment_id = ?",
-            (index, iso(cursor), row["appointment_id"]),
+            """INSERT INTO queue_status(appointment_id, queue_position, estimated_time, last_updated)
+               VALUES (?, ?, ?, CURRENT_TIMESTAMP)""",
+            (row["appointment_id"], index, iso(cursor)),
         )
         cursor += timedelta(minutes=avg_minutes)
 
 
 def recalc_all(conn):
     conn.execute(
-        """UPDATE appointments
-           SET queue_position = NULL, estimated_time = NULL
-           WHERE status NOT IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')"""
+        """DELETE FROM queue_status
+           WHERE appointment_id IN (
+               SELECT appointment_id FROM appointments
+               WHERE status NOT IN ('BOOKED', 'CHECKED_IN', 'IN_CONSULTATION')
+           )"""
     )
     pairs = conn.execute(
         """SELECT DISTINCT doctor_id, date(scheduled_time) AS day
@@ -342,7 +376,7 @@ def slot_conflict(conn, doctor_id, scheduled_time, exclude_appointment_id=None):
 
 
 def next_available_slot(conn, doctor_id, requested_at, exclude_appointment_id=None):
-    candidate = requested_at.replace(second=0, microsecond=0)
+    candidate = round_up_to_slot(requested_at)
     for _ in range(96):
         if not slot_conflict(conn, doctor_id, iso(candidate), exclude_appointment_id):
             return candidate
@@ -455,7 +489,8 @@ class AppHandler(SimpleHTTPRequestHandler):
                     raise ValueError("Appointment not found")
                 if row["status"] in ("COMPLETED", "IN_CONSULTATION"):
                     raise ValueError("Completed or active consultations cannot be cancelled")
-                conn.execute("UPDATE appointments SET status = 'CANCELLED', queue_position = NULL, estimated_time = NULL WHERE appointment_id = ?", (appointment_id,))
+                conn.execute("UPDATE appointments SET status = 'CANCELLED' WHERE appointment_id = ?", (appointment_id,))
+                conn.execute("DELETE FROM queue_status WHERE appointment_id = ?", (appointment_id,))
                 recalc_for_appointment(conn, appointment_id)
                 conn.commit()
                 write_json(self, {"ok": True, "queue": queue_payload(conn)})
@@ -532,12 +567,13 @@ def book_appointment(conn, data):
     if not conn.execute("SELECT 1 FROM doctors WHERE doctor_id = ? AND is_active = 1", (doctor_id,)).fetchone():
         raise ValueError("Doctor not found or inactive")
     requested_time = parse_dt(data.get("scheduled_time") or iso(now()))
-    scheduled_time = iso(requested_time)
+    arrival_time = now()
+    scheduled_time = iso(arrival_time)
     if appointment_type == "SCHEDULED":
         scheduled_time = iso(next_available_slot(conn, doctor_id, requested_time))
     priority = 0 if appointment_type == "EMERGENCY" else (2 if appointment_type == "WALK_IN" else 1)
     status = "CHECKED_IN" if appointment_type in ("WALK_IN", "EMERGENCY") else "BOOKED"
-    check_in_time = iso(now()) if appointment_type in ("WALK_IN", "EMERGENCY") else None
+    check_in_time = iso(arrival_time) if appointment_type in ("WALK_IN", "EMERGENCY") else None
     cur = conn.execute(
         """INSERT INTO appointments(patient_id, doctor_id, scheduled_time, appointment_type, status, priority, check_in_time, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -604,7 +640,8 @@ def finish_consultation(conn, appointment_id):
     end = now()
     duration = max(1, int((end - parse_dt(row["start_time"])).total_seconds() // 60))
     conn.execute("UPDATE consultations SET end_time = ?, duration = ? WHERE consultation_id = ?", (iso(end), duration, row["consultation_id"]))
-    conn.execute("UPDATE appointments SET status = 'COMPLETED', queue_position = NULL, estimated_time = NULL WHERE appointment_id = ?", (appointment_id,))
+    conn.execute("UPDATE appointments SET status = 'COMPLETED' WHERE appointment_id = ?", (appointment_id,))
+    conn.execute("DELETE FROM queue_status WHERE appointment_id = ?", (appointment_id,))
     avg = conn.execute(
         """SELECT ROUND(AVG(duration)) AS avg_duration
            FROM (SELECT duration FROM consultations c
@@ -625,12 +662,29 @@ def queue_payload(conn, doctor_id=None):
         where = f"({where}) AND a.doctor_id = ?"
         args.append(doctor_id)
     rows = conn.execute(
-        f"""SELECT a.*, p.name AS patient_name, p.phone, d.name AS doctor_name, d.specialization
+        f"""SELECT
+                a.appointment_id,
+                a.patient_id,
+                a.doctor_id,
+                a.scheduled_time,
+                a.appointment_type,
+                a.status,
+                a.priority,
+                a.check_in_time,
+                a.notes,
+                a.created_at,
+                q.queue_position,
+                q.estimated_time,
+                p.name AS patient_name,
+                p.phone,
+                d.name AS doctor_name,
+                d.specialization
             FROM appointments a
             JOIN patients p ON p.patient_id = a.patient_id
             JOIN doctors d ON d.doctor_id = a.doctor_id
+            LEFT JOIN queue_status q ON q.appointment_id = a.appointment_id
             WHERE {where}
-            ORDER BY a.status IN ('COMPLETED','CANCELLED','NO_SHOW'), d.name, a.queue_position IS NULL, a.queue_position, a.scheduled_time""",
+            ORDER BY a.status IN ('COMPLETED','CANCELLED','NO_SHOW'), d.name, q.queue_position IS NULL, q.queue_position, a.scheduled_time""",
         args,
     ).fetchall()
     notifications = dict_rows(conn.execute(
@@ -673,17 +727,22 @@ def reports_payload(conn):
     ))
     performance = dict_rows(conn.execute("SELECT * FROM v_doctor_performance ORDER BY name"))
     above_avg_wait = dict_rows(conn.execute(
-        """SELECT p.name AS patient_name, d.name AS doctor_name, a.estimated_time, a.scheduled_time,
-                  CAST((julianday(a.estimated_time) - julianday(a.scheduled_time)) * 24 * 60 AS INTEGER) AS delay_minutes
-           FROM appointments a
-           JOIN patients p ON p.patient_id = a.patient_id
-           JOIN doctors d ON d.doctor_id = a.doctor_id
-           WHERE a.estimated_time IS NOT NULL
-             AND delay_minutes > (
-                SELECT COALESCE(AVG(CAST((julianday(estimated_time) - julianday(scheduled_time)) * 24 * 60 AS INTEGER)), 0)
-                FROM appointments WHERE estimated_time IS NOT NULL
-             )
-           ORDER BY delay_minutes DESC LIMIT 6"""
+        """WITH waits AS (
+               SELECT p.name AS patient_name,
+                      d.name AS doctor_name,
+                      q.estimated_time,
+                      a.scheduled_time,
+                      CAST((julianday(q.estimated_time) - julianday(a.scheduled_time)) * 24 * 60 AS INTEGER) AS delay_minutes
+               FROM appointments a
+               JOIN queue_status q ON q.appointment_id = a.appointment_id
+               JOIN patients p ON p.patient_id = a.patient_id
+               JOIN doctors d ON d.doctor_id = a.doctor_id
+           )
+           SELECT *
+           FROM waits
+           WHERE delay_minutes > (SELECT COALESCE(AVG(delay_minutes), 0) FROM waits)
+           ORDER BY delay_minutes DESC
+           LIMIT 6"""
     ))
     return {
         "stats": dict(stats),
