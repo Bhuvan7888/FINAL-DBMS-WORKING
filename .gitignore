@@ -1,8 +1,19 @@
-node_modules/
+.DS_Store
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Backend
+backend/.venv/
+backend/.env
 __pycache__/
 *.py[cod]
-.DS_Store
-*.zip
+
+# Local databases and generated archives
+*.db
+*.sqlite
 *.db-shm
 *.db-wal
-*.db.backup-before-schema-fix
+*.zip

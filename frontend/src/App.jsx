@@ -48,7 +48,8 @@ async function api(path, options = {}) {
   }
 
   if (!response.ok) {
-    throw new Error(data.error || text.trim() || "API server is unavailable. Start the Python backend on port 8000.");
+    const detail = Array.isArray(data.detail) ? data.detail.map((item) => item.msg).join(", ") : data.detail;
+    throw new Error(detail || data.error || text.trim() || "API server is unavailable. Start the FastAPI backend on port 8000.");
   }
 
   return data;
